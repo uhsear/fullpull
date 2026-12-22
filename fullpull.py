@@ -38,6 +38,7 @@ the token argument is "-". A token typed as an argument shows in the process lis
     python fullpull.py <service_url> <output_folder> --apply --resume
     python fullpull.py <service_url> <output_folder> --apply --attachments
     python fullpull.py <service_url> <output_folder> --apply --delay 1
+    python fullpull.py --verify-attachments <geodatabase>.attachments
     python fullpull.py --self-check
     python fullpull.py --self-check-live        # the same layer checks against SELF_CHECK_URL
 """
@@ -45,6 +46,7 @@ the token argument is "-". A token typed as an argument shows in the process lis
 import argparse
 import contextlib
 import gzip
+import hashlib
 import http.server
 import importlib.util
 import io
@@ -149,6 +151,9 @@ ATTACH_BATCH = 100
 # gives no way to see a list cut short below the server's cap. The pull is refused by
 # default. True (or --allow-uncounted-attachments) accepts the cap rule alone and warns.
 ALLOW_UNCOUNTED_ATTACHMENTS = False
+
+# One per layer beside its attachment folder, in the format that `sha256sum -c` reads.
+MANIFEST_SUFFIX = ".sha256"
 
 # Layer --self-check-live exercises. --self-check itself never leaves the machine: it runs
 # the same layer checks against a stub server it starts on 127.0.0.1. This one defaults to
@@ -1067,7 +1072,7 @@ def fetch_attachment_infos(session, layer_url, batch, cap, tally, token=None):
 
 
 def download_attachment(session, layer_url, parent, info, folder, token=None):
-    """Write one attachment to `folder` and return its size. Raises on a short body.
+    """Write one attachment to `folder`. Returns (path, SHA-256). Raises on a short body.
 
     The token is sent as a query parameter, because the attachment resource is a GET, so a
     failure message is scrubbed before it is raised: requests puts the whole URL in it.
@@ -1075,7 +1080,7 @@ def download_attachment(session, layer_url, parent, info, folder, token=None):
     url = f"{layer_url}/{parent}/attachments/{info['id']}"
     path = os.path.join(folder, "%s_%s" % (info["id"], safe_filename(info.get("name"))))
     part = path + ".part"
-    got, head = 0, b""
+    got, head, digest = 0, b"", hashlib.sha256()
     if token:
         mask_token_in_logs(token)
     _pace(session)
@@ -1088,6 +1093,7 @@ def download_attachment(session, layer_url, parent, info, folder, token=None):
                 for chunk in resp.iter_content(65536):
                     head = head or chunk
                     fh.write(chunk)
+                    digest.update(chunk)
                     got += len(chunk)
             length = resp.headers.get("Content-Length")
             if resp.headers.get("Content-Encoding") or not (length or "").isdigit():
@@ -1103,7 +1109,62 @@ def download_attachment(session, layer_url, parent, info, folder, token=None):
     finally:
         if os.path.exists(part):
             os.remove(part)
-    return got
+    return path, digest.hexdigest()
+
+
+def _file_sha256(path):
+    digest = hashlib.sha256()
+    with open(path, "rb") as fh:
+        for chunk in iter(lambda: fh.read(1 << 20), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def verify_attachments(folder):
+    """Hash every file the manifests in a .attachments folder list. Returns the exit code.
+
+    A layer folder with no manifest fails too: its pull did not finish, or it is older than
+    the manifests. A file that no manifest lists is only counted, because a new pull keeps the
+    files of attachments that were since deleted on the server.
+    """
+    if not os.path.isdir(folder):
+        print("ERROR: no such folder: %s" % folder)
+        return 1
+    problems, listed = [], set()
+    entries = sorted(os.listdir(folder))
+    manifests = [e for e in entries if e.endswith(MANIFEST_SUFFIX)]
+    for entry in entries:
+        if os.path.isdir(os.path.join(folder, entry)) and entry + MANIFEST_SUFFIX not in manifests:
+            problems.append("NO MANIFEST  %s" % entry)
+    for manifest in manifests:
+        with open(os.path.join(folder, manifest), encoding="utf-8") as fh:
+            lines = fh.read().splitlines()
+        for number, line in enumerate(lines, 1):
+            match = re.match(r"([0-9a-f]{64}) \*(.+)$", line)
+            if not match:
+                problems.append("BAD LINE     %s line %d" % (manifest, number))
+                continue
+            path = os.path.normpath(os.path.join(folder, match.group(2)))
+            listed.add(path)
+            try:
+                same = _file_sha256(path) == match.group(1)
+            except FileNotFoundError:
+                problems.append("MISSING      %s" % match.group(2))
+            except OSError as exc:
+                problems.append("UNREADABLE   %s: %s" % (match.group(2), exc))
+            else:
+                if not same:
+                    problems.append("CHANGED      %s" % match.group(2))
+    if not manifests:
+        problems.append("NO MANIFEST  nothing in %s could be checked" % folder)
+    extra = sum(os.path.normpath(os.path.join(where, name)) not in listed
+                for entry in entries for where, _, names in os.walk(os.path.join(folder, entry))
+                for name in names)
+    for problem in problems:
+        print(problem)
+    print("%d file(s) in %d manifest(s), %d problem(s), %d file(s) in no manifest"
+          % (len(listed), len(manifests), len(problems), extra))
+    return 1 if problems else 0
 
 
 def _has_listable_attachments(meta, name):
@@ -1161,17 +1222,26 @@ def pull_attachments(session, service_url, layer, name, gdb, expected, token=Non
     tally = {"counts_unsupported": (meta.get("advancedQueryCapabilities") or {}).get(
                  "supportsQueryAttachmentsCountOnly") is False,
              "allow_uncounted": allow_uncounted, "by_count": 0, "by_cap": 0}
-    root = os.path.join(gdb + ".attachments", name)
-    files, parents = 0, set()
+    top = gdb + ".attachments"
+    root = os.path.join(top, name)
+    manifest = root + MANIFEST_SUFFIX
+    # A manifest of an earlier pull must not vouch for files this pull is about to replace.
+    if os.path.exists(manifest):
+        os.remove(manifest)
+    lines, parents = [], set()
     for i in range(0, len(ids), step):
         for parent, info in fetch_attachment_infos(session, layer_url, ids[i:i + step],
                                                     cap, tally, token):
             folder = os.path.join(root, str(parent))
             os.makedirs(folder, exist_ok=True)
-            download_attachment(session, layer_url, parent, info, folder, token)
-            files += 1
+            path, digest = download_attachment(session, layer_url, parent, info, folder, token)
+            lines.append("%s *%s\n" % (digest, os.path.relpath(path, top).replace(os.sep, "/")))
             parents.add(parent)
-    return {"files": files, "features": len(parents), "by_count": tally["by_count"],
+    os.makedirs(top, exist_ok=True)
+    with open(manifest + ".part", "w", encoding="utf-8", newline="\n") as fh:
+        fh.writelines(lines)
+    os.replace(manifest + ".part", manifest)
+    return {"files": len(lines), "features": len(parents), "by_count": tally["by_count"],
             "by_cap": tally["by_cap"]}
 
 
@@ -2382,7 +2452,8 @@ def _att_layer(n=250, every=7, per=2, **flags):
 
 
 def _files(folder):
-    return sorted(os.path.join(d, f) for d, _, fs in os.walk(folder) for f in fs)
+    return sorted(os.path.join(d, f) for d, _, fs in os.walk(folder) for f in fs
+                  if not f.endswith(MANIFEST_SUFFIX))
 
 
 def _attachment_checks(t, env):
@@ -2411,6 +2482,46 @@ def _attachment_checks(t, env):
                            "%d_%s" % (one[0], one[1])), "rb") as fh:
         check(fh.read() == one[2], "an attachment is written byte for byte")
     check(not [f for f in _files(folder) if f.endswith(".part")], "no .part file is left behind")
+
+    top = os.path.join(folder, "a.gdb.attachments")
+
+    def verify(where=top):
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out), _swapped("arcpy", None):
+            return main(["--verify-attachments", where]), out.getvalue()
+
+    code, out = verify()
+    check(code == 0 and out == "%d file(s) in 1 manifest(s), 0 problem(s), 0 file(s) in no "
+          "manifest\n" % truth, "--verify-attachments passes a fresh pull, without arcpy")
+    files = _files(folder)
+    size = os.path.getsize(files[0])
+    with open(files[0], "r+b") as fh:
+        fh.write(b"X")
+    os.replace(files[1], files[1] + ".moved")
+    code, out = verify()
+    check(code == 1 and os.path.getsize(files[0]) == size and out.count("CHANGED") == 1
+          and out.count("MISSING") == 1 and "1 file(s) in no manifest" in out,
+          "a file changed at the same size and a file moved away both fail  <-- pinned defect")
+
+    def locked(path):
+        raise PermissionError("held")
+    with _swapped("_file_sha256", locked):
+        code, out = verify()
+    check(code == 1 and out.count("UNREADABLE") == truth, "a file that cannot be read fails")
+    manifest = os.path.join(top, "Pts" + MANIFEST_SUFFIX)
+    with open(manifest, "a", encoding="utf-8") as fh:
+        fh.write("half a li")
+    check("BAD LINE     Pts.sha256 line %d" % (truth + 1) in verify()[1],
+          "a manifest line that is cut short is named")
+    layer.f["att_404"] = True
+    stub.layers = {0: layer}
+    raises(lambda: pull_attachments(env.session, env.base, {"id": 0, "name": "Pts"}, "Pts",
+                                    os.path.join(folder, "a.gdb"), len(layer.rows)),
+           "a second pull that fails is refused", text="attachment")
+    code, out = verify()
+    check(code == 1 and "NO MANIFEST  Pts\n" in out and "nothing in" in out,
+          "a failed pull leaves no manifest of the pull before it  <-- pinned defect")
+    check(verify(top + "x")[0] == 1, "a folder that is not there fails")
 
     raises(lambda: env.att(_att_layer(att_drop_groups=True)),
            "a list that drops a feature the server counts is refused  <-- pinned defect",
@@ -2925,6 +3036,9 @@ def _parser():
                     help="Skip layers an earlier interrupted run already finished")
     ap.add_argument("--attachments", action="store_true",
                     help="Also download attachments, refusing any batch that came back short")
+    ap.add_argument("--verify-attachments", metavar="FOLDER",
+                    help="Hash the files in a .attachments folder again, compare them with its "
+                         "manifests and exit. Needs no server and no arcpy")
     ap.add_argument("--delay", type=_seconds, default=None,
                     help="Seconds between requests, to stay under a server's rate limit "
                          "(default: DELAY in CONFIG)")
@@ -2959,6 +3073,8 @@ def main(argv=None):
         return self_check()
     if args.self_check_live:
         return self_check_live()
+    if args.verify_attachments is not None:
+        return verify_attachments(args.verify_attachments)
 
     # Anything not supplied on the command line falls back to the CONFIG block, so the
     # script runs bare for the common case and stays scriptable for the rest.

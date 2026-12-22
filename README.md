@@ -170,6 +170,25 @@ For a layer with `hasAttachments` the pass does this:
 A layer that has attachments but does not advertise `supportsQueryAttachments` is refused, not
 skipped. A run that fails on an attachment fails its layer and does not record it in the progress file.
 
+### Checking the files later
+
+A complete pull is no promise about the files a year later. When every attachment of a layer has
+arrived, the run writes `<geodatabase>.attachments/<layer>.sha256`. It holds one SHA-256 per file,
+taken from the bytes as they arrived. This command reads the files again and compares them:
+
+```
+python fullpull.py --verify-attachments <geodatabase>.attachments
+```
+
+It names each file that is `MISSING`, `CHANGED` or `UNREADABLE`, and exits 1. It exits 1 too for a
+layer folder with no manifest, because that pull failed or is older than the manifests. It needs
+no server and no arcpy. The manifest is in the format of `sha256sum`, so `sha256sum -c` run inside the
+`.attachments` folder gives the same answer.
+
+Files that no manifest lists are counted, not refused: a new pull keeps the file of an attachment
+that was since deleted on the server. A manifest shows that the files are the ones the server sent.
+It does not show that the server still holds the same attachments. For that, pull again.
+
 ### What the documentation says, and what was seen
 
 - `queryAttachments` takes `objectIds`, returns `attachmentGroups` with `parentObjectId` and
@@ -272,6 +291,7 @@ propy fullpull.py <service_url> <output_folder> [gdb_name] [token] [out_sr] [whe
 | `--resume` | Skip layers an earlier interrupted run already finished |
 | `--attachments` | Also download attachments, refusing any batch that came back short |
 | `--allow-uncounted-attachments` | With `--attachments`, accept a server that cannot count attachments per feature, on the cap rule alone |
+| `--verify-attachments FOLDER` | Hash the files in a `.attachments` folder again, compare them with its manifests, and exit |
 | `--delay SECONDS` | Wait this long between the start of one request and the next. Overrides `DELAY` (0.5). `--delay 0` turns it off. A negative value is refused |
 
 A unique prefix of a flag is refused, so `--attach` is an error and not `--attachments`.
@@ -399,10 +419,10 @@ PASS  a prefix of --attachments is refused, not expanded  <-- pinned defect
 PASS  an arcpy that imports but fails its licence is not reported as missing  <-- pinned defect
 ...
 --------------------------------------------------------------------
-259 assertions, 0 failed
+266 assertions, 0 failed
 ```
 
-The full run prints all 259 assertions. Each `...` line is where this block is cut.
+The full run prints all 266 assertions. Each `...` line is where this block is cut.
 
 It starts an HTTP server on `127.0.0.1` that behaves like ArcGIS Server and can be told to fail in
 the ways above: re-serve page one, drop rows it counted, return no count, truncate an attachment
@@ -418,13 +438,13 @@ Exit code 0 means every assertion held. Any failure prints `FAIL` and exits 1.
 
 | Host | Python | Assertions |
 |---|---|---:|
-| Windows | 3.13.2 (`C:\Python313`, needs `requests`, see below) | 259 |
-| Windows, ArcGIS conda env | 3.13.7 | 259 |
-| Windows, venv | 3.9.25 | 259 |
-| Windows, venv | 3.12.10 | 259 |
-| Linux | 3.12.3 | 259 |
+| Windows | 3.13.17 (`C:\Python313`, needs `requests`, see below) | 266 |
+| Windows, ArcGIS conda env | 3.13.7 | 266 |
+| Windows, venv | 3.9.25 | 266 |
+| Windows, venv | 3.12.10 | 266 |
+| Linux | 3.12.16 | 266 |
 
-`C:\Python313` has no `requests` of its own. The 259 assertions ran there because `requests` comes
+`C:\Python313` has no `requests` of its own. The 266 assertions ran there because `requests` comes
 from the user site packages, and `PYTHONNOUSERSITE=1` or `-I` fails with `ModuleNotFoundError`. Run
 `python -m pip install requests` first on a bare interpreter.
 
@@ -440,8 +460,8 @@ python -m coverage run --branch fullpull.py --self-check
 python -m coverage report -m --include=fullpull.py
 ```
 
-reports 1,623 statements with none missed and 456 branches with none partial, 100 percent, on the
-geo venv (Python 3.13.2). `--include=fullpull.py` matters on the ArcGIS environment, where the
+reports 1,707 statements with none missed and 480 branches with none partial, 100 percent, on the
+workstation (Python 3.13.17). `--include=fullpull.py` matters on the ArcGIS environment, where the
 report would otherwise list arcpy's own files. The two lines that look unreachable offline, the
 `except` branches around `import arcpy` and the false side of `if __name__ == "__main__"`, are
 reached by running the file again under another name with arcpy made to fail in each way. What
